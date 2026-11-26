@@ -13,6 +13,8 @@
 //   7        aks_get_lock_state(device)            scalar out: bit 2 = unlocked since boot
 //   17, 35   aks_get_(extended_)device_state       struct out: DER SET{ SEQUENCE{ UTF8String key, INTEGER value } ... }
 //            keys ss sls sb sfa sgs sas sgpe srcd sms bh; ss = 4, sls = lock state (0 unlocked; 3 would be "no passcode").
+//            On macOS (or when native_aks_per_user_not_found() > 0), per-user bag handles (< -3) return kIOReturnNotFound
+//            so LocalAuthentication verifies the login password via PAM/OpenDirectory without altering the device state.
 //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
 //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
 //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
@@ -23,7 +25,9 @@
 extern "C" void native_keyevents_open_refused(void);
 extern "C" bool native_aks_state_enabled(void);
 extern "C" uint32_t native_aks_lock_state(void);
+extern "C" int native_aks_per_user_not_found(void) __attribute__((weak_import));
 extern "C" void native_aks_call(uint32_t selector, int32_t result);
+extern "C" void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result) __attribute__((weak_import));
 extern "C" void native_aks_opened(void);
 extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 
@@ -36,7 +40,25 @@ constexpr uint32_t kStateFlags = 4;
 constexpr uint64_t kSystemHandle = 0;
 constexpr IOReturn kAksError = (IOReturn)0xe00002bc;   // what libaks reports itself when the connection is missing
 constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;
-constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0; // kIOReturnNotFound -> MobileKeyBag -8 (NotFound)
+constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0;
+
+bool perUserNotFoundEnabled() {
+    if (&native_aks_per_user_not_found) {
+        int mode = native_aks_per_user_not_found();
+        if (mode >= 0) return mode > 0;
+    }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return true;
+#else
+    return false;
+#endif
+}
+bool isPerUserBag(uint64_t rawHandle) {
+    uint32_t low = static_cast<uint32_t>(rawHandle);
+    int32_t bag = 0;
+    __builtin_memcpy(&bag, &low, sizeof bag);
+    return bag < -3;
+}
 
 // Self-contained so wrapping does not depend on when the kernel's crypto provider registers.
 class Sha256 {
@@ -255,11 +277,12 @@ public:
             break;
         case kSelDeviceState:
         case kSelExtendedDeviceState: {
-            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }
-            // Per-user macOS session keybags use negative uid handles (< -3; -3 is device_keybag_handle, 0 is system).
-            // No per-user SEP keybag exists here; return kIOReturnNotFound so MobileKeyBag reports NotFound (-8) and
-            // LocalAuthentication verifies macOS user passwords through OpenDirectory instead of a missing MKB bag.
-            if (args->scalarInputCount == 1 && args->scalarInput && (int32_t)args->scalarInput[0] < -3) {
+            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0 ||
+                (args->scalarInputCount == 1 && !args->scalarInput)) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
                 rc = kAksNotFound;
                 break;
             }
@@ -279,7 +302,10 @@ public:
             break;
         default: break;
         }
+        uint32_t reportedInCount = (args && args->scalarInput) ? args->scalarInputCount : 0;
+        uint64_t reportedIn0 = reportedInCount ? args->scalarInput[0] : 0;
         native_aks_call(selector, (int32_t)rc);
+        if (&native_aks_call_detail) native_aks_call_detail(selector, reportedInCount, reportedIn0, (int32_t)rc);
         return rc;
     }
 };

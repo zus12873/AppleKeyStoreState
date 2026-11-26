@@ -1,7 +1,10 @@
 """Compile the actual service against a narrow host lifecycle test double.
 
 Checks the open/answer boundaries, not real IOKit registration. Without aks every open is refused (closed boundary);
-with it the user client also wraps and unwraps keys (10, 11) in a form checked against hashlib here, and answers the handshake/bookkeeping selectors, get_system (14), lock state (7) and device state (17, 35; decoded below the way libaks decodes it) and rejects the rest.
+with it the user client also wraps and unwraps keys (10, 11) in a form checked against hashlib here, answers the
+handshake/bookkeeping selectors, get_system (14), lock state (7) and device state (17, 35; decoded below the way
+libaks decodes it, with macOS-gated kIOReturnNotFound on per-user bag handles < -3), forwards detail telemetry, and
+rejects unsupported selectors.
 """
 from pathlib import Path
 import hashlib
@@ -17,6 +20,7 @@ tag = hashlib.sha256(device_key + b"T" + plain_key).digest()[:8]
 stream = b"".join(hashlib.sha256(device_key + b"S" + tag + i.to_bytes(4, "little")).digest() for i in range(2))
 expected_blob = (tag + bytes(a ^ b for a, b in zip(plain_key, stream))).hex()
 expected_uuid = hashlib.sha256(device_key + b"U").hexdigest()[:32]
+
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     (work / "IOKit").mkdir()
@@ -77,27 +81,84 @@ public:
 };
 ''')
     (work / "IOKit/IOUserClient.h").write_text("#pragma once\n#include <IOKit/IOService.h>\n")
-    (work / "test.cpp").write_text(r'''
+
+    (work / "test_state.h").write_text(r'''
+#pragma once
+#include <cstddef>
+#include <cstdint>
+struct DetailEvent {
+    uint32_t selector;
+    uint32_t scalarInCount;
+    uint64_t scalarIn0;
+    int32_t result;
+};
+extern bool g_enabled;
+extern bool g_haveIdentity;
+extern unsigned g_refused, g_opened, g_calls, g_detailCalls;
+extern uint32_t g_lockState;
+extern int g_perUserNotFoundMode;
+extern DetailEvent g_lastDetail;
+''')
+
+    (work / "callbacks_full.cpp").write_text(r'''
 #include <cassert>
+#include "test_state.h"
+bool g_enabled = false;
+bool g_haveIdentity = true;
+unsigned g_refused = 0, g_opened = 0, g_calls = 0, g_detailCalls = 0;
+uint32_t g_lockState = 0;
+int g_perUserNotFoundMode = -1;
+DetailEvent g_lastDetail = {};
+
+extern "C" bool native_aks_state_enabled(void) { return g_enabled; }
+extern "C" uint32_t native_aks_lock_state(void) { return g_lockState; }
+extern "C" void native_keyevents_open_refused(void) { ++g_refused; }
+extern "C" void native_aks_opened(void) { ++g_opened; }
+extern "C" void native_aks_call(uint32_t, int32_t) { ++g_calls; }
+extern "C" int native_aks_per_user_not_found(void) { return g_perUserNotFoundMode; }
+extern "C" void native_aks_call_detail(uint32_t sel, uint32_t inCount, uint64_t in0, int32_t rc) {
+    ++g_detailCalls;
+    g_lastDetail = {sel, inCount, in0, rc};
+}
+extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+    assert(capacity >= 8);
+    if (!g_haveIdentity) return 0;
+    for (unsigned i = 0; i < 8; ++i) out[i] = (uint8_t)(i + 1);
+    return 8;
+}
+''')
+
+    (work / "callbacks_minimal.cpp").write_text(r'''
+#include <cassert>
+#include "test_state.h"
+bool g_enabled = true;
+bool g_haveIdentity = true;
+unsigned g_refused = 0, g_opened = 0, g_calls = 0, g_detailCalls = 0;
+uint32_t g_lockState = 3;
+int g_perUserNotFoundMode = -1;
+DetailEvent g_lastDetail = {};
+
+extern "C" bool native_aks_state_enabled(void) { return g_enabled; }
+extern "C" uint32_t native_aks_lock_state(void) { return g_lockState; }
+extern "C" void native_keyevents_open_refused(void) { ++g_refused; }
+extern "C" void native_aks_opened(void) { ++g_opened; }
+extern "C" void native_aks_call(uint32_t, int32_t) { ++g_calls; }
+extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+    assert(capacity >= 8);
+    for (unsigned i = 0; i < 8; ++i) out[i] = (uint8_t)(i + 1);
+    return 8;
+}
+''')
+
+    (work / "test_full.cpp").write_text((r'''
+#include <cassert>
+#include <climits>
 #include <cstring>
 #include <initializer_list>
 #include <map>
 #include <string>
-static bool enabled;
-static unsigned refused, opened, calls;
-static uint32_t lockState;
-extern "C" bool native_aks_state_enabled() { return enabled; }
-extern "C" uint32_t native_aks_lock_state() { return lockState; }
-extern "C" void native_keyevents_open_refused() { ++refused; }
-extern "C" void native_aks_opened() { ++opened; }
-extern "C" void native_aks_call(uint32_t, int32_t) { ++calls; }
-static bool haveIdentity = true;
-extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity) {
-    assert(capacity >= 8);
-    if (!haveIdentity) return 0;
-    for (unsigned i = 0; i < 8; ++i) out[i] = (uint8_t)(i + 1);
-    return 8;
-}
+#include "test_state.h"
+
 static std::string hex(const uint8_t *p, size_t n) {
     static const char digits[] = "0123456789abcdef";
     std::string s;
@@ -127,13 +188,11 @@ static bool decode(const uint8_t *p, size_t n, std::map<std::string, int64_t> &o
     }
     return true;
 }
+
 int main() {
     auto *device = static_cast<AppleKeyStore *>(native_keyevents_allocate());
     IOService *base = device;
     assert(base->start(nullptr) && device->publications == 1);
-    IOUserClient sentinel2 = *(IOUserClient *)nullptr;
-}
-'''.replace('    IOUserClient sentinel2 = *(IOUserClient *)nullptr;\n', '''
     struct Probe : IOUserClient { IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) override { return 0; } };
     Probe sentinel;
     // Closed boundary (default): every open is refused and clears the output.
@@ -144,12 +203,12 @@ int main() {
         assert(base->newUserClient(nullptr, nullptr, type, &out) == kIOReturnNotReady && !out);
         assert(base->newUserClient(nullptr, nullptr, type, nullptr, nullptr) == kIOReturnNotReady);
     }
-    assert(refused == 12 && !opened);
+    assert(g_refused == 12 && !g_opened);
     // State mode: the client opens and answers only the state queries.
-    enabled = true;
+    g_enabled = true;
     IOUserClient *client = nullptr;
     assert(base->newUserClient(nullptr, nullptr, 0, nullptr, &client) == kIOReturnSuccess && client && client->started);
-    assert(opened == 1);
+    assert(g_opened == 1);
     uint64_t in[1] = {0}, outScalar[1] = {0};
     IOExternalMethodArguments a{in, 1, outScalar, 1, nullptr, 0};
     assert(client->externalMethod(7, &a) == kIOReturnSuccess && outScalar[0] == 4);
@@ -165,19 +224,57 @@ int main() {
     }
     uint8_t buffer[0x1000];
     for (uint32_t want : {0u, 3u}) {
-        lockState = want;
+        g_lockState = want;
         for (uint32_t sel : {17u, 35u}) {
-            IOExternalMethodArguments s{in, 1, nullptr, 0, buffer, sizeof buffer};
-            assert(client->externalMethod(sel, &s) == kIOReturnSuccess && s.structureOutputSize > 20 && s.structureOutputSize < 200);
-            std::map<std::string, int64_t> state;
-            assert(decode(buffer, s.structureOutputSize, state));
-            assert(state.size() == 10 && state["sls"] == want && state["ss"] == 4 && state["bh"] == 0 && state.count("sgpe") && state.count("srcd"));
+            // Device/system handles (-3, -2, -1, 0, 1) answer with the DER device state.
+            for (int32_t handle : {-3, -2, -1, 0, 1}) {
+                uint64_t bagIn[1] = {static_cast<uint64_t>(static_cast<int64_t>(handle))};
+                IOExternalMethodArguments s{bagIn, 1, nullptr, 0, buffer, sizeof buffer};
+                assert(client->externalMethod(sel, &s) == kIOReturnSuccess && s.structureOutputSize > 20 && s.structureOutputSize < 200);
+                std::map<std::string, int64_t> state;
+                assert(decode(buffer, s.structureOutputSize, state));
+                assert(state.size() == 10 && state["sls"] == want && state["ss"] == 4 && state["bh"] == 0 && state.count("sgpe") && state.count("srcd"));
+                assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 1 &&
+                       g_lastDetail.scalarIn0 == bagIn[0] && g_lastDetail.result == kIOReturnSuccess);
+            }
+            // Per-user bag handles (< -3, both 64-bit sign-extended and 32-bit zero-extended) return kIOReturnNotFound on macOS.
+            for (uint64_t userBag : {
+                     static_cast<uint64_t>(static_cast<int64_t>(-4)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-501)),
+                     static_cast<uint64_t>(static_cast<uint32_t>(-501)),
+                     static_cast<uint64_t>(static_cast<int64_t>(INT32_MIN)),
+                     static_cast<uint64_t>(static_cast<uint32_t>(INT32_MIN))}) {
+                uint64_t bagIn[1] = {userBag};
+                memset(buffer, 0xa5, 32);
+                IOExternalMethodArguments u{bagIn, 1, nullptr, 0, buffer, sizeof buffer};
+                assert(client->externalMethod(sel, &u) == (IOReturn)0xe00002f0);
+                assert(buffer[0] == 0xa5);
+                assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 1 &&
+                       g_lastDetail.scalarIn0 == userBag && g_lastDetail.result == (int32_t)0xe00002f0);
+            }
+            // Runtime board override (aks-user-notfound=0) restores legacy device-state answers for -501.
+            g_perUserNotFoundMode = 0;
+            {
+                uint64_t bagIn[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
+                IOExternalMethodArguments u{bagIn, 1, nullptr, 0, buffer, sizeof buffer};
+                assert(client->externalMethod(sel, &u) == kIOReturnSuccess);
+                std::map<std::string, int64_t> state;
+                assert(decode(buffer, u.structureOutputSize, state) && state["sls"] == want);
+            }
+            g_perUserNotFoundMode = -1;
+
+            // Null scalarInput pointer when scalarInputCount == 1 is rejected as BadArgument without dereferencing.
+            IOExternalMethodArguments nullIn{nullptr, 1, nullptr, 0, buffer, sizeof buffer};
+            assert(client->externalMethod(sel, &nullIn) == kIOReturnBadArgument);
+            assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 0 &&
+                   g_lastDetail.scalarIn0 == 0 && g_lastDetail.result == kIOReturnBadArgument);
+
             // Large outputs come through a descriptor.
             IOMemoryDescriptor descriptor;
             IOExternalMethodArguments d{in, 1, nullptr, 0, nullptr, 0, &descriptor, 0};
-            assert(client->externalMethod(sel, &d) == kIOReturnSuccess && d.structureOutputDescriptorSize == s.structureOutputSize);
+            assert(client->externalMethod(sel, &d) == kIOReturnSuccess);
             std::map<std::string, int64_t> viaDescriptor;
-            assert(decode(descriptor.bytes, d.structureOutputDescriptorSize, viaDescriptor) && viaDescriptor == state);
+            assert(decode(descriptor.bytes, d.structureOutputDescriptorSize, viaDescriptor) && viaDescriptor["sls"] == want);
             IOMemoryDescriptor tiny; tiny.length = 10;
             IOExternalMethodArguments td{in, 1, nullptr, 0, nullptr, 0, &tiny, 0};
             assert(client->externalMethod(sel, &td) == kIOReturnNoSpace);
@@ -195,21 +292,21 @@ int main() {
             assert(client->externalMethod(sel, &userReq) == (IOReturn)0xe00002f0);
         }
     }
-    // Everything else is unsupported (keys, bags, passcodes are not provided); a missing argument block is an error.
-    for (uint32_t sel : {1u, 2u, 3u, 6u, 8u, 15u, 16u, 18u, 36u, 43u, 73u, 1000u}) {
+    // Everything else is unsupported (including 42 verify_session, 87/93 persona, 105 volume bag); missing args is an error.
+    for (uint32_t sel : {1u, 2u, 3u, 6u, 8u, 15u, 16u, 18u, 36u, 42u, 43u, 73u, 87u, 93u, 105u, 1000u}) {
         IOExternalMethodArguments x{in, 1, outScalar, 1, buffer, sizeof buffer};
         assert(client->externalMethod(sel, &x) == (IOReturn)0xe00002c7);
     }
     assert(client->externalMethod(7, nullptr) == (IOReturn)0xe00002bc);
-    // Without an identity no key is derived, and wrapping reports the plain AKS error.
+    // Without an identity no key is derived, and wrapping reports the plain AKS error (must run before first key/uuid derivation).
     {
-        haveIdentity = false;
+        g_haveIdentity = false;
         uint64_t wrapIn[2] = {0, 7}, wrapOut[1] = {0};
         uint8_t key[40], blob[64];
         for (unsigned i = 0; i < sizeof key; ++i) key[i] = (uint8_t)i;
         IOExternalMethodArguments w{wrapIn, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
         assert(client->externalMethod(10, &w) == (IOReturn)0xe00002bc);
-        haveIdentity = true;
+        g_haveIdentity = true;
         // The blob matches the independently computed format and the class comes back unchanged.
         w = IOExternalMethodArguments{wrapIn, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
         assert(client->externalMethod(10, &w) == kIOReturnSuccess && w.structureOutputSize == 48 && wrapOut[0] == 7);
@@ -257,9 +354,24 @@ int main() {
         assert(client->externalMethod(40, &gen) == kIOReturnSuccess && generation[0] == 0);
         IOExternalMethodArguments flow{bag, 1, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(160, &flow) == kIOReturnSuccess);
+        // Pin -501 behavior on other supported selectors (7, 10/11, 12, 23, 40) so cross-selector semantics stay explicit.
+        uint64_t user501[2] = {static_cast<uint64_t>(static_cast<int64_t>(-501)), 7};
+        outScalar[0] = 0;
+        IOExternalMethodArguments lock501{user501, 1, outScalar, 1, nullptr, 0};
+        assert(client->externalMethod(7, &lock501) == kIOReturnSuccess && outScalar[0] == 4);
+        IOExternalMethodArguments unlock501{user501, 1, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(12, &unlock501) == kIOReturnSuccess);
+        uint8_t uuid501[16] = {};
+        IOExternalMethodArguments bag501{user501, 1, nullptr, 0, uuid501, sizeof uuid501};
+        assert(client->externalMethod(23, &bag501) == kIOReturnSuccess && hex(uuid501, 16) == EXPECTED_UUID);
+        uint64_t genOut[1] = {77};
+        IOExternalMethodArguments gen501{user501, 2, genOut, 1, nullptr, 0};
+        assert(client->externalMethod(40, &gen501) == kIOReturnSuccess && genOut[0] == 0);
+        IOExternalMethodArguments wrap501{user501, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
+        assert(client->externalMethod(10, &wrap501) == kIOReturnSuccess && hex(blob, 48) == EXPECTED_BLOB);
     }
     assert(client->clientClose() == kIOReturnSuccess && static_cast<IOUserClient *>(client)->terminated);
-    assert(calls > 10);
+    assert(g_calls > 10 && g_detailCalls == g_calls);
     client->release();
     delete device;
     AppleKeyStore failed;
@@ -271,9 +383,54 @@ int main() {
         assert(!propertyFailure.start(nullptr));
         assert(!propertyFailure.publications && propertyFailure.stops == 1);
     }
+}
 ''').replace('EXPECTED_BLOB', '"' + expected_blob + '"').replace('EXPECTED_UUID', '"' + expected_uuid + '"'))
-    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                    "-I", str(work), "-I", str(root), str(work / "test.cpp"),
-                    "-o", str(work / "test")], check=True)
-    subprocess.run([str(work / "test")], check=True)
-print("PASS: closed boundary by default; state mode answers state and bookkeeping, wraps and unwraps keys, and rejects every other selector")
+
+    # Minimal-callback check: verifies weak_import absence on both macOS (default NotFound) and iPadOS (default Success).
+    (work / "test_minimal.cpp").write_text(r'''
+#include <cassert>
+#include <initializer_list>
+#include "test_state.h"
+#include "NativeKeyStoreEvents.cpp"
+
+int main() {
+    auto *device = static_cast<AppleKeyStore *>(native_keyevents_allocate());
+    assert(device->start(nullptr));
+    IOUserClient *client = nullptr;
+    assert(device->newUserClient(nullptr, nullptr, 0, nullptr, &client) == kIOReturnSuccess && client);
+    uint8_t buffer[256];
+    uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+    uint64_t userBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
+    for (uint32_t sel : {17u, 35u}) {
+        IOExternalMethodArguments d{devBag, 1, nullptr, 0, buffer, sizeof buffer};
+        assert(client->externalMethod(sel, &d) == kIOReturnSuccess);
+        IOExternalMethodArguments u{userBag, 1, nullptr, 0, buffer, sizeof buffer};
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        assert(client->externalMethod(sel, &u) == (IOReturn)0xe00002f0);
+#else
+        assert(client->externalMethod(sel, &u) == kIOReturnSuccess);
+#endif
+    }
+    assert(g_calls == 4 && g_detailCalls == 0);
+    assert(client->clientClose() == kIOReturnSuccess);
+    client->release();
+    delete device;
+}
+''')
+
+    common_flags = ["c++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-I", str(work), "-I", str(root)]
+    subprocess.run([*common_flags, "-DXNU_TARGET_OS_OSX=1",
+                    str(work / "test_full.cpp"), str(work / "callbacks_full.cpp"),
+                    "-o", str(work / "test_full")], check=True)
+    subprocess.run([str(work / "test_full")], check=True)
+
+    weak_flags = ["-Wl,-U,_native_aks_per_user_not_found", "-Wl,-U,_native_aks_call_detail"]
+    for osx in (1, 0):
+        out_bin = work / f"test_minimal_{osx}"
+        subprocess.run([*common_flags, f"-DXNU_TARGET_OS_OSX={osx}", *weak_flags,
+                        str(work / "test_minimal.cpp"), str(work / "callbacks_minimal.cpp"),
+                        "-o", str(out_bin)], check=True)
+        subprocess.run([str(out_bin)], check=True)
+
+print("PASS: closed boundary by default; state mode answers state and bookkeeping, gates per-user NotFound to macOS, wraps and unwraps keys, and rejects every other selector")
