@@ -97,6 +97,7 @@ extern bool g_haveIdentity;
 extern unsigned g_refused, g_opened, g_calls, g_detailCalls;
 extern uint32_t g_lockState;
 extern int g_perUserNotFoundMode;
+extern int g_softScreenLockMode;
 extern DetailEvent g_lastDetail;
 ''')
 
@@ -108,6 +109,7 @@ bool g_haveIdentity = true;
 unsigned g_refused = 0, g_opened = 0, g_calls = 0, g_detailCalls = 0;
 uint32_t g_lockState = 0;
 int g_perUserNotFoundMode = -1;
+int g_softScreenLockMode = -1;
 DetailEvent g_lastDetail = {};
 
 extern "C" bool native_aks_state_enabled(void) { return g_enabled; }
@@ -116,6 +118,7 @@ extern "C" void native_keyevents_open_refused(void) { ++g_refused; }
 extern "C" void native_aks_opened(void) { ++g_opened; }
 extern "C" void native_aks_call(uint32_t, int32_t) { ++g_calls; }
 extern "C" int native_aks_per_user_not_found(void) { return g_perUserNotFoundMode; }
+extern "C" int native_aks_soft_screen_lock(void) { return g_softScreenLockMode; }
 extern "C" void native_aks_call_detail(uint32_t sel, uint32_t inCount, uint64_t in0, int32_t rc) {
     ++g_detailCalls;
     g_lastDetail = {sel, inCount, in0, rc};
@@ -292,8 +295,57 @@ int main() {
             assert(client->externalMethod(sel, &userReq) == (IOReturn)0xe00002f0);
         }
     }
+    // Soft screen-lock (selectors 8, 32, 9) on macOS: unlocked at boot -> sel 8/32 latches lock on device handle
+    // -> null-passcode sel 9 returns kIOReturnNotPermitted (0xe00002e2) -> non-empty passcode sel 9 clears latch.
+    {
+        uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+        uint64_t userBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
+        uint64_t nullUnlock[4] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0, 0, 0};
+        uint64_t pwdUnlock[4] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0x1000, 8, 0};
+        IOExternalMethodArguments nu{nullUnlock, 4, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+        for (uint32_t lockSel : {8u, 32u}) {
+            IOExternalMethodArguments badLock{devBag, 1, outScalar, 1, nullptr, 0};
+            assert(client->externalMethod(lockSel, &badLock) == kIOReturnBadArgument);
+            IOExternalMethodArguments nullLock{nullptr, 1, nullptr, 0, nullptr, 0};
+            assert(client->externalMethod(lockSel, &nullLock) == kIOReturnBadArgument);
+            IOExternalMethodArguments userLock{userBag, 1, nullptr, 0, nullptr, 0};
+            assert(client->externalMethod(lockSel, &userLock) == (IOReturn)0xe00002f0);
+            IOExternalMethodArguments devLock{devBag, 1, nullptr, 0, nullptr, 0};
+            assert(client->externalMethod(lockSel, &devLock) == kIOReturnSuccess);
+            assert(client->externalMethod(9, &nu) == (IOReturn)0xe00002e2);
+            // Device state & lock-state queries remain unlocked while soft screen-lock is latched.
+            outScalar[0] = 0;
+            IOExternalMethodArguments ls{devBag, 1, outScalar, 1, nullptr, 0};
+            assert(client->externalMethod(7, &ls) == kIOReturnSuccess && outScalar[0] == 4);
+            IOExternalMethodArguments ds{devBag, 1, nullptr, 0, buffer, sizeof buffer};
+            assert(client->externalMethod(17, &ds) == kIOReturnSuccess);
+            // Non-empty passcode clears latch and succeeds.
+            IOExternalMethodArguments pu{pwdUnlock, 4, nullptr, 0, nullptr, 0};
+            assert(client->externalMethod(9, &pu) == kIOReturnSuccess);
+            assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+        }
+        // Structure-input passcode also clears latch.
+        IOExternalMethodArguments devLock{devBag, 1, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(8, &devLock) == kIOReturnSuccess);
+        assert(client->externalMethod(9, &nu) == (IOReturn)0xe00002e2);
+        const uint8_t pw[4] = {'p', 'a', 's', 's'};
+        IOExternalMethodArguments spu{devBag, 1, nullptr, 0, nullptr, 0, nullptr, 0, pw, sizeof pw};
+        assert(client->externalMethod(9, &spu) == kIOReturnSuccess);
+        assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+        // Runtime override (aks-screen-lock=0) restores legacy unsupported 8/32 and permissive 9.
+        assert(client->externalMethod(8, &devLock) == kIOReturnSuccess);
+        g_softScreenLockMode = 0;
+        assert(client->externalMethod(8, &devLock) == (IOReturn)0xe00002c7);
+        assert(client->externalMethod(32, &devLock) == (IOReturn)0xe00002c7);
+        assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+        g_softScreenLockMode = -1;
+        // Clear latch left from prior lock before continuing.
+        IOExternalMethodArguments pu{pwdUnlock, 4, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(9, &pu) == kIOReturnSuccess);
+    }
     // Everything else is unsupported (including 42 verify_session, 87/93 persona, 105 volume bag); missing args is an error.
-    for (uint32_t sel : {1u, 2u, 3u, 6u, 8u, 15u, 16u, 18u, 36u, 42u, 43u, 73u, 87u, 93u, 105u, 1000u}) {
+    for (uint32_t sel : {1u, 2u, 3u, 6u, 15u, 16u, 18u, 36u, 42u, 43u, 73u, 87u, 93u, 105u, 1000u}) {
         IOExternalMethodArguments x{in, 1, outScalar, 1, buffer, sizeof buffer};
         assert(client->externalMethod(sel, &x) == (IOReturn)0xe00002c7);
     }
@@ -411,7 +463,17 @@ int main() {
         assert(client->externalMethod(sel, &u) == kIOReturnSuccess);
 #endif
     }
-    assert(g_calls == 4 && g_detailCalls == 0);
+    uint64_t nullUnlock[4] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0, 0, 0};
+    IOExternalMethodArguments devLock{devBag, 1, nullptr, 0, nullptr, 0};
+    IOExternalMethodArguments nu{nullUnlock, 4, nullptr, 0, nullptr, 0};
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    assert(client->externalMethod(8, &devLock) == kIOReturnSuccess);
+    assert(client->externalMethod(9, &nu) == (IOReturn)0xe00002e2);
+#else
+    assert(client->externalMethod(8, &devLock) == (IOReturn)0xe00002c7);
+    assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
+#endif
+    assert(g_calls == 6 && g_detailCalls == 0);
     assert(client->clientClose() == kIOReturnSuccess);
     client->release();
     delete device;
@@ -425,7 +487,8 @@ int main() {
                     "-o", str(work / "test_full")], check=True)
     subprocess.run([str(work / "test_full")], check=True)
 
-    weak_flags = ["-Wl,-U,_native_aks_per_user_not_found", "-Wl,-U,_native_aks_call_detail"]
+    weak_flags = ["-Wl,-U,_native_aks_per_user_not_found", "-Wl,-U,_native_aks_soft_screen_lock",
+                  "-Wl,-U,_native_aks_call_detail"]
     for osx in (1, 0):
         out_bin = work / f"test_minimal_{osx}"
         subprocess.run([*common_flags, f"-DXNU_TARGET_OS_OSX={osx}", *weak_flags,

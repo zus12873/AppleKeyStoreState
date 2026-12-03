@@ -8,7 +8,14 @@
 //
 // Answers (selectors and layouts read from the unchanged target's libaks/MobileKeyBag, see docs/touch-nt36532e.md; the set that is
 // enough for the system daemons on iOS 16.7 was established on hardware by github.com/dipa-studio/ios-sweet, whose notes document it):
-//   0, 4, 5, 9, 12, 13, 26, 27, 55, 101, 102   succeed, no outputs (open handshake, bag/assertion/notify bookkeeping)
+//   0, 4, 5, 12, 13, 26, 27, 55, 101, 102      succeed, no outputs (open handshake, bag/assertion/notify bookkeeping)
+//   8, 32    aks_lock_device(device, now)          on macOS (or native_aks_soft_screen_lock() > 0), latch soft screen-lock
+//                                                  state on device handles (-3..0) without disturbing key wrapping or state queries;
+//                                                  unsupported elsewhere.
+//   9        aks_unlock_device(device, pwd, len)   succeeds on iPadOS/unlocked state; while macOS soft screen-lock is latched,
+//                                                  empty-passcode calls (MKBUnlockDevice(NULL, NULL)) return kIOReturnNotPermitted
+//                                                  so loginwindow presents the Lock Screen login UI on wake, while non-empty
+//                                                  passcode calls clear the latch and succeed.
 //   14       aks_get_system                        scalar out: system keybag handle 0 (keybagd then needs no systembag.kb)
 //   7        aks_get_lock_state(device)            scalar out: bit 2 = unlocked since boot
 //   17, 35   aks_get_(extended_)device_state       struct out: DER SET{ SEQUENCE{ UTF8String key, INTEGER value } ... }
@@ -26,13 +33,15 @@ extern "C" void native_keyevents_open_refused(void);
 extern "C" bool native_aks_state_enabled(void);
 extern "C" uint32_t native_aks_lock_state(void);
 extern "C" int native_aks_per_user_not_found(void) __attribute__((weak_import));
+extern "C" int native_aks_soft_screen_lock(void) __attribute__((weak_import));
 extern "C" void native_aks_call(uint32_t selector, int32_t result);
 extern "C" void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result) __attribute__((weak_import));
 extern "C" void native_aks_opened(void);
 extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 
 namespace {
-constexpr uint32_t kSelLockState = 7, kSelGetSystem = 14, kSelDeviceState = 17, kSelExtendedDeviceState = 35;
+constexpr uint32_t kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
+constexpr uint32_t kSelDeviceState = 17, kSelLockDeviceNow = 32, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelCacheFlow = 160;
 constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
 constexpr uint64_t kUnlockedSinceBoot = 4;
@@ -40,11 +49,24 @@ constexpr uint32_t kStateFlags = 4;
 constexpr uint64_t kSystemHandle = 0;
 constexpr IOReturn kAksError = (IOReturn)0xe00002bc;   // what libaks reports itself when the connection is missing
 constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;
+constexpr IOReturn kAksNotPermitted = (IOReturn)0xe00002e2;
 constexpr IOReturn kAksNotFound = (IOReturn)0xe00002f0;
+volatile uint32_t gSoftDeviceLocked = 0;
 
 bool perUserNotFoundEnabled() {
     if (&native_aks_per_user_not_found) {
         int mode = native_aks_per_user_not_found();
+        if (mode >= 0) return mode > 0;
+    }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return true;
+#else
+    return false;
+#endif
+}
+bool softScreenLockEnabled() {
+    if (&native_aks_soft_screen_lock) {
+        int mode = native_aks_soft_screen_lock();
         if (mode >= 0) return mode > 0;
     }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -260,10 +282,41 @@ public:
         else switch (selector) {
         // Handshake right after IOServiceOpen (a failure makes libaks drop the connection and reopen on every call), and the
         // bag/assertion/notification calls that need no answer in an environment without keybags.
-        case 0: case 4: case 5: case 9: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:
+        case 0: case 4: case 5: case 12: case 13: case 26: case 27: case 55: case 101: case 102: case kSelCacheFlow:
             args->scalarOutputCount = 0;
             rc = kIOReturnSuccess;
             break;
+        case kSelLockDevice:
+        case kSelLockDeviceNow:
+            if (!softScreenLockEnabled()) break;
+            if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount != 0) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            if (isPerUserBag(args->scalarInput[0])) {
+                rc = perUserNotFoundEnabled() ? kAksNotFound : kAksUnsupported;
+                break;
+            }
+            __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);
+            rc = kIOReturnSuccess;
+            break;
+        case kSelUnlockDevice: {
+            args->scalarOutputCount = 0;
+            if (!softScreenLockEnabled()) {
+                rc = kIOReturnSuccess;
+                break;
+            }
+            bool hasPasscode = (args->scalarInputCount >= 3 && args->scalarInput &&
+                                args->scalarInput[1] != 0 && args->scalarInput[2] != 0) ||
+                               (args->structureInput && args->structureInputSize > 0);
+            if (__atomic_load_n(&gSoftDeviceLocked, __ATOMIC_ACQUIRE) != 0 && !hasPasscode) {
+                rc = kAksNotPermitted;
+                break;
+            }
+            if (hasPasscode) __atomic_store_n(&gSoftDeviceLocked, 0u, __ATOMIC_RELEASE);
+            rc = kIOReturnSuccess;
+            break;
+        }
         case kSelGetSystem:
             if (args->scalarOutputCount < 1 || !args->scalarOutput) { rc = kIOReturnBadArgument; break; }
             args->scalarOutput[0] = kSystemHandle;
