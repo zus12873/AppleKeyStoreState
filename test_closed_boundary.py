@@ -3,7 +3,7 @@
 Checks the open/answer boundaries, not real IOKit registration. Without aks every open is refused (closed boundary);
 with it the user client also wraps and unwraps keys (10, 11) in a form checked against hashlib here, answers the
 handshake/bookkeeping selectors, get_system (14), lock state (7) and device state (17, 35; decoded below the way
-libaks decodes it, with macOS-gated kIOReturnNotFound on per-user bag handles < -3), forwards detail telemetry, and
+libaks decodes it, with macOS-gated kIOReturnNotFound on per-user bag handles < -3 except -6 systemKeychain), forwards detail telemetry, and
 rejects unsupported selectors.
 """
 from pathlib import Path
@@ -229,9 +229,16 @@ int main() {
     for (uint32_t want : {0u, 3u}) {
         g_lockState = want;
         for (uint32_t sel : {17u, 35u}) {
-            // Device/system handles (-3, -2, -1, 0, 1) answer with the DER device state.
-            for (int32_t handle : {-3, -2, -1, 0, 1}) {
-                uint64_t bagIn[1] = {static_cast<uint64_t>(static_cast<int64_t>(handle))};
+            // Device/system handles (-6 systemKeychain, -3..1; both 64-bit sign-extended and 32-bit zero-extended for -6) answer with the DER device state.
+            for (uint64_t devBagIn : {
+                     static_cast<uint64_t>(static_cast<int64_t>(-6)),
+                     static_cast<uint64_t>(static_cast<uint32_t>(-6)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-3)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-2)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-1)),
+                     static_cast<uint64_t>(static_cast<int64_t>(0)),
+                     static_cast<uint64_t>(static_cast<int64_t>(1))}) {
+                uint64_t bagIn[1] = {devBagIn};
                 IOExternalMethodArguments s{bagIn, 1, nullptr, 0, buffer, sizeof buffer};
                 assert(client->externalMethod(sel, &s) == kIOReturnSuccess && s.structureOutputSize > 20 && s.structureOutputSize < 200);
                 std::map<std::string, int64_t> state;
@@ -240,9 +247,11 @@ int main() {
                 assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 1 &&
                        g_lastDetail.scalarIn0 == bagIn[0] && g_lastDetail.result == kIOReturnSuccess);
             }
-            // Per-user bag handles (< -3, both 64-bit sign-extended and 32-bit zero-extended) return kIOReturnNotFound on macOS.
+            // Per-user/non-existent bag handles (< -3 except -6, both 64-bit sign-extended and 32-bit zero-extended) return kIOReturnNotFound on macOS.
             for (uint64_t userBag : {
                      static_cast<uint64_t>(static_cast<int64_t>(-4)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-5)),
+                     static_cast<uint64_t>(static_cast<int64_t>(-7)),
                      static_cast<uint64_t>(static_cast<int64_t>(-501)),
                      static_cast<uint64_t>(static_cast<uint32_t>(-501)),
                      static_cast<uint64_t>(static_cast<int64_t>(INT32_MIN)),
@@ -452,10 +461,13 @@ int main() {
     assert(device->newUserClient(nullptr, nullptr, 0, nullptr, &client) == kIOReturnSuccess && client);
     uint8_t buffer[256];
     uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+    uint64_t sysKeychainBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-6))};
     uint64_t userBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-501))};
     for (uint32_t sel : {17u, 35u}) {
         IOExternalMethodArguments d{devBag, 1, nullptr, 0, buffer, sizeof buffer};
         assert(client->externalMethod(sel, &d) == kIOReturnSuccess);
+        IOExternalMethodArguments sk{sysKeychainBag, 1, nullptr, 0, buffer, sizeof buffer};
+        assert(client->externalMethod(sel, &sk) == kIOReturnSuccess);
         IOExternalMethodArguments u{userBag, 1, nullptr, 0, buffer, sizeof buffer};
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         assert(client->externalMethod(sel, &u) == (IOReturn)0xe00002f0);
@@ -473,7 +485,7 @@ int main() {
     assert(client->externalMethod(8, &devLock) == (IOReturn)0xe00002c7);
     assert(client->externalMethod(9, &nu) == kIOReturnSuccess);
 #endif
-    assert(g_calls == 6 && g_detailCalls == 0);
+    assert(g_calls == 8 && g_detailCalls == 0);
     assert(client->clientClose() == kIOReturnSuccess);
     client->release();
     delete device;

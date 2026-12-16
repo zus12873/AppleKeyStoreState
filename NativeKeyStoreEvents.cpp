@@ -10,7 +10,7 @@
 // enough for the system daemons on iOS 16.7 was established on hardware by github.com/dipa-studio/ios-sweet, whose notes document it):
 //   0, 4, 5, 12, 13, 26, 27, 55, 101, 102      succeed, no outputs (open handshake, bag/assertion/notify bookkeeping)
 //   8, 32    aks_lock_device(device, now)          on macOS (or native_aks_soft_screen_lock() > 0), latch soft screen-lock
-//                                                  state on device handles (-3..0) without disturbing key wrapping or state queries;
+//                                                  state on device/system handles (-3..0, -6) without disturbing key wrapping or state queries;
 //                                                  unsupported elsewhere.
 //   9        aks_unlock_device(device, pwd, len)   succeeds on iPadOS/unlocked state; while macOS soft screen-lock is latched,
 //                                                  empty-passcode calls (MKBUnlockDevice(NULL, NULL)) return kIOReturnNotPermitted
@@ -20,8 +20,9 @@
 //   7        aks_get_lock_state(device)            scalar out: bit 2 = unlocked since boot
 //   17, 35   aks_get_(extended_)device_state       struct out: DER SET{ SEQUENCE{ UTF8String key, INTEGER value } ... }
 //            keys ss sls sb sfa sgs sas sgpe srcd sms bh; ss = 4, sls = lock state (0 unlocked; 3 would be "no passcode").
-//            On macOS (or when native_aks_per_user_not_found() > 0), per-user bag handles (< -3) return kIOReturnNotFound
-//            so LocalAuthentication verifies the login password via PAM/OpenDirectory without altering the device state.
+//            On macOS (or when native_aks_per_user_not_found() > 0), per-user bag handles (< -3, excluding
+//            AKSHandle.systemKeychain = -6) return kIOReturnNotFound so LocalAuthentication verifies the login
+//            password via PAM/OpenDirectory without breaking dasd/ProactiveSupport system keychain queries (-6).
 //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
 //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
 //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
@@ -47,6 +48,7 @@ constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
 constexpr uint64_t kUnlockedSinceBoot = 4;
 constexpr uint32_t kStateFlags = 4;
 constexpr uint64_t kSystemHandle = 0;
+constexpr int32_t kSystemKeychainHandle = -6;         // AKSHandle.systemKeychain (macOS DeviceHandle=6, queried by dasd/ProactiveSupport)
 constexpr IOReturn kAksError = (IOReturn)0xe00002bc;   // what libaks reports itself when the connection is missing
 constexpr IOReturn kAksUnsupported = (IOReturn)0xe00002c7;
 constexpr IOReturn kAksNotPermitted = (IOReturn)0xe00002e2;
@@ -79,7 +81,7 @@ bool isPerUserBag(uint64_t rawHandle) {
     uint32_t low = static_cast<uint32_t>(rawHandle);
     int32_t bag = 0;
     __builtin_memcpy(&bag, &low, sizeof bag);
-    return bag < -3;
+    return bag < -3 && bag != kSystemKeychainHandle;
 }
 
 // Self-contained so wrapping does not depend on when the kernel's crypto provider registers.
