@@ -26,6 +26,9 @@
 //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
 //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
 //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
+//   31       aks_get_configuration                 scalar in: optional bag; struct out: DER SET of configuration entries
+//                                                  (etp, epp, [guuid], mua, cf, bd, [uuuid], gp=0, cpg=0; enables
+//                                                  MKBDeviceGetGracePeriod so macOS Lock Screen settings loads).
 //   40       aks_generation                        scalars in: bag, operation; scalar out: generation 0
 //   160      aks_enable_cache_flow                 succeeds, no outputs
 #include <IOKit/IOService.h>
@@ -42,7 +45,7 @@ extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
 
 namespace {
 constexpr uint32_t kSelLockState = 7, kSelLockDevice = 8, kSelUnlockDevice = 9, kSelGetSystem = 14;
-constexpr uint32_t kSelDeviceState = 17, kSelLockDeviceNow = 32, kSelExtendedDeviceState = 35;
+constexpr uint32_t kSelDeviceState = 17, kSelGetConfiguration = 31, kSelLockDeviceNow = 32, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelCacheFlow = 160;
 constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
 constexpr uint64_t kUnlockedSinceBoot = 4;
@@ -252,6 +255,24 @@ size_t entrySize(const char *key, uint64_t value) {
     size_t body = (2 + kl) + (2 + derIntegerContent(value, c));
     return 2 + body;
 }
+size_t octetEntrySize(const char *key, size_t vl) {
+    size_t kl = 0; while (key[kl]) ++kl;
+    size_t body = (2 + kl) + (2 + vl);
+    return 2 + body;
+}
+void putIntEntry(DerWriter &w, const char *key, uint64_t value) {
+    uint8_t c[9]; size_t kl = 0; while (key[kl]) ++kl;
+    size_t il = derIntegerContent(value, c);
+    w.put(0x30); w.len((2 + kl) + (2 + il));
+    w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)key[i]);
+    w.put(0x02); w.put((uint8_t)il); for (size_t i = 0; i < il; ++i) w.put(c[i]);
+}
+void putOctetEntry(DerWriter &w, const char *key, const uint8_t *val, size_t vl) {
+    size_t kl = 0; while (key[kl]) ++kl;
+    w.put(0x30); w.len((2 + kl) + (2 + vl));
+    w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)key[i]);
+    w.put(0x04); w.put((uint8_t)vl); for (size_t i = 0; i < vl; ++i) w.put(val[i]);
+}
 }  // namespace
 
 // DER SET of SEQUENCE{UTF8String, INTEGER}. Returns the length, or 0 when the buffer is too small.
@@ -263,13 +284,29 @@ extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_
     for (const Entry &e : entries) total += entrySize(e.key, e.value);
     DerWriter w{out, capacity};
     w.put(0x31); w.len(total);
-    for (const Entry &e : entries) {
-        uint8_t c[9]; size_t kl = 0; while (e.key[kl]) ++kl;
-        size_t il = derIntegerContent(e.value, c);
-        w.put(0x30); w.len((2 + kl) + (2 + il));
-        w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)e.key[i]);
-        w.put(0x02); w.put((uint8_t)il); for (size_t i = 0; i < il; ++i) w.put(c[i]);
-    }
+    for (const Entry &e : entries) putIntEntry(w, e.key, e.value);
+    return w.ok ? w.n : 0;
+}
+
+// DER SET of SEQUENCE{UTF8String, INTEGER|OCTET STRING} for aks_get_configuration (selector 31).
+// Matches macOS AppleKeyStore defaults (gp=0 -> MKBDeviceGetGracePeriod returns { GracePeriod = 0; }).
+extern "C" size_t native_aks_encode_config(uint8_t *out, size_t capacity, const uint8_t *groupUuid, const uint8_t *userUuid) {
+    size_t total = entrySize("etp", 172800) + entrySize("epp", 604800) +
+                   entrySize("mua", 10) + entrySize("cf", 1) + entrySize("bd", 5) +
+                   entrySize("gp", 0) + entrySize("cpg", 0);
+    if (groupUuid) total += octetEntrySize("guuid", 16);
+    if (userUuid) total += octetEntrySize("uuuid", 16);
+    DerWriter w{out, capacity};
+    w.put(0x31); w.len(total);
+    putIntEntry(w, "etp", 172800);
+    putIntEntry(w, "epp", 604800);
+    if (groupUuid) putOctetEntry(w, "guuid", groupUuid, 16);
+    putIntEntry(w, "mua", 10);
+    putIntEntry(w, "cf", 1);
+    putIntEntry(w, "bd", 5);
+    if (userUuid) putOctetEntry(w, "uuuid", userUuid, 16);
+    putIntEntry(w, "gp", 0);
+    putIntEntry(w, "cpg", 0);
     return w.ok ? w.n : 0;
 }
 
@@ -350,6 +387,32 @@ public:
         case kSelWrapKey: rc = wrapKey(args); break;
         case kSelUnwrapKey: rc = unwrapKey(args); break;
         case kSelBagUuid: rc = bagUuid(args); break;
+        case kSelGetConfiguration: {
+            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0 ||
+                (args->scalarInputCount == 1 && !args->scalarInput)) {
+                rc = kIOReturnBadArgument;
+                break;
+            }
+            if (args->scalarInputCount == 1 && isPerUserBag(args->scalarInput[0]) && perUserNotFoundEnabled()) {
+                rc = kAksNotFound;
+                break;
+            }
+            uint8_t key[32], guuid[32], uuuid[32];
+            const uint8_t *gp = nullptr, *up = nullptr;
+            if (deviceKey(key)) {
+                const uint8_t gl = 'G', ul = 'U';
+                Sha256 hg, hu;
+                hg.update(key, 32); hg.update(&gl, 1); hg.final(guuid);
+                hu.update(key, 32); hu.update(&ul, 1); hu.final(uuuid);
+                gp = guuid;
+                up = uuuid;
+            }
+            uint8_t der[192];
+            size_t n = native_aks_encode_config(der, sizeof der, gp, up);
+            if (!n) { rc = kIOReturnNoSpace; break; }
+            rc = writeOutput(args, der, n);
+            break;
+        }
         case kSelGeneration:
             if (args->scalarInputCount != 2 || !args->scalarOutput || args->scalarOutputCount != 1) { rc = kIOReturnBadArgument; break; }
             args->scalarOutput[0] = 0;
