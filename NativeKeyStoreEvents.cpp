@@ -188,8 +188,13 @@ void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8
 }
 IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_t n) {
     if (args->structureOutputDescriptor) {
-        if (n > args->structureOutputDescriptor->getLength()) return kIOReturnNoSpace;
-        args->structureOutputDescriptor->writeBytes(0, data, n);
+        IOMemoryDescriptor *memory = args->structureOutputDescriptor;
+        if (n > memory->getLength()) return kIOReturnNoSpace;
+        IOReturn prep = memory->prepare();
+        if (prep != kIOReturnSuccess) return prep;
+        size_t wrote = memory->writeBytes(0, data, n);
+        memory->complete();
+        if (wrote != n) return kIOReturnVMError;
         args->structureOutputDescriptorSize = (uint32_t)n;
         return kIOReturnSuccess;
     }

@@ -27,6 +27,7 @@ with tempfile.TemporaryDirectory() as directory:
     (work / "IOKit").mkdir()
     (work / "IOKit/IOService.h").write_text(r'''
 #pragma once
+#include <cassert>
 #include <cstdint>
 #include <cstddef>
 using UInt32 = uint32_t;
@@ -38,13 +39,27 @@ constexpr IOReturn kIOReturnBadArgument = -8;
 constexpr IOReturn kIOReturnNoSpace = -9;
 constexpr IOReturn kIOReturnNoMemory = -10;
 constexpr IOReturn kIOReturnError = -11;
+constexpr IOReturn kIOReturnVMError = -12;
 class OSDictionary {};
 class OSObject { public: virtual ~OSObject() = default; void release() { delete this; } };
 class IOMemoryDescriptor {
 public:
     uint8_t bytes[512]; size_t length = 512;
+    int wireCount = 0; unsigned prepares = 0, completes = 0;
+    IOReturn prepareResult = kIOReturnSuccess;
+    size_t maxWrite = 512;
     size_t getLength() const { return length; }
-    size_t writeBytes(size_t offset, const void *p, size_t n) { for (size_t i = 0; i < n; ++i) bytes[offset + i] = ((const uint8_t *)p)[i]; return n; }
+    IOReturn prepare() {
+        if (prepareResult != kIOReturnSuccess) return prepareResult;
+        ++wireCount; ++prepares; return kIOReturnSuccess;
+    }
+    IOReturn complete() { assert(wireCount > 0); --wireCount; ++completes; return kIOReturnSuccess; }
+    size_t writeBytes(size_t offset, const void *p, size_t n) {
+        assert(wireCount > 0);
+        size_t take = n < maxWrite ? n : maxWrite;
+        for (size_t i = 0; i < take; ++i) bytes[offset + i] = ((const uint8_t *)p)[i];
+        return take;
+    }
 };
 struct IOExternalMethodArguments {
     const uint64_t *scalarInput; uint32_t scalarInputCount; uint64_t *scalarOutput; uint32_t scalarOutputCount;
@@ -295,15 +310,17 @@ int main() {
             assert(g_lastDetail.selector == sel && g_lastDetail.scalarInCount == 0 &&
                    g_lastDetail.scalarIn0 == 0 && g_lastDetail.result == kIOReturnBadArgument);
 
-            // Large outputs come through a descriptor.
+            // Large outputs come through an unprepared IOGeneralMemoryDescriptor that must be prepared/completed.
             IOMemoryDescriptor descriptor;
             IOExternalMethodArguments d{in, 1, nullptr, 0, nullptr, 0, &descriptor, 0};
             assert(client->externalMethod(sel, &d) == kIOReturnSuccess);
+            assert(descriptor.prepares == 1 && descriptor.completes == 1 && descriptor.wireCount == 0);
             std::map<std::string, int64_t> viaDescriptor;
             assert(decode(descriptor.bytes, d.structureOutputDescriptorSize, viaDescriptor) && viaDescriptor["sls"] == want);
             IOMemoryDescriptor tiny; tiny.length = 10;
             IOExternalMethodArguments td{in, 1, nullptr, 0, nullptr, 0, &tiny, 0};
             assert(client->externalMethod(sel, &td) == kIOReturnNoSpace);
+            assert(tiny.prepares == 0 && tiny.completes == 0 && tiny.wireCount == 0);
             IOExternalMethodArguments none{nullptr, 0, nullptr, 0, buffer, sizeof buffer};
             assert(client->externalMethod(sel, &none) == kIOReturnSuccess);
             IOExternalMethodArguments small{in, 1, nullptr, 0, buffer, 10};
@@ -468,10 +485,20 @@ int main() {
             assert(ints["gp"] == 0 && ints["cpg"] == 0 && ints["etp"] == 172800 && ints["epp"] == 604800 &&
                    ints["mua"] == 10 && ints["cf"] == 1 && ints["bd"] == 5);
             assert(octs["guuid"] == EXPECTED_GUUID && octs["uuuid"] == EXPECTED_UUID);
-            // Large output descriptor path (libaks passes 0x8000-byte outBuf -> IOKit IOMemoryDescriptor).
+            // Large output descriptor path (libaks passes 0x8000-byte outBuf -> unprepared IOKit IOMemoryDescriptor).
             IOMemoryDescriptor desc;
             IOExternalMethodArguments cfgD{devBag, 1, nullptr, 0, nullptr, 0, &desc, 0};
             assert(client->externalMethod(31, &cfgD) == kIOReturnSuccess && cfgD.structureOutputDescriptorSize == 127);
+            assert(desc.prepares == 1 && desc.completes == 1 && desc.wireCount == 0);
+            // Descriptor prepare() failure and short writeBytes() must fail cleanly without leaking a wire.
+            IOMemoryDescriptor prepFail; prepFail.prepareResult = kIOReturnVMError;
+            IOExternalMethodArguments cfgPF{devBag, 1, nullptr, 0, nullptr, 0, &prepFail, 0};
+            assert(client->externalMethod(31, &cfgPF) == kIOReturnVMError);
+            assert(prepFail.prepares == 0 && prepFail.completes == 0 && prepFail.wireCount == 0);
+            IOMemoryDescriptor shortWr; shortWr.maxWrite = 16;
+            IOExternalMethodArguments cfgSW{devBag, 1, nullptr, 0, nullptr, 0, &shortWr, 0};
+            assert(client->externalMethod(31, &cfgSW) == kIOReturnVMError);
+            assert(shortWr.prepares == 1 && shortWr.completes == 1 && shortWr.wireCount == 0);
             // Per-user bag returns kIOReturnNotFound on macOS; bad args / small buffer rejected cleanly.
             IOExternalMethodArguments cfg501{user501, 1, nullptr, 0, buffer, sizeof buffer};
             assert(client->externalMethod(31, &cfg501) == (IOReturn)0xe00002f0);
